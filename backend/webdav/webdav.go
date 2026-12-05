@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -41,6 +42,7 @@ import (
 	"github.com/rclone/rclone/fs/list"
 	"github.com/rclone/rclone/lib/encoder"
 	"github.com/rclone/rclone/lib/pacer"
+	"github.com/rclone/rclone/lib/readers"
 	"github.com/rclone/rclone/lib/rest"
 )
 
@@ -172,6 +174,27 @@ Set to 0 to disable chunked uploading.
 			Help:     "Exclude ownCloud mounted storages",
 			Advanced: true,
 			Default:  false,
+		}, {
+			Name: "put_redirect",
+			Help: `Allow the server to redirect uploads.
+
+If set, rclone sends "Expect: 100-continue" with each single request
+upload. A server can then reply with a 307 or 308 redirect instead of
+"100 Continue", before any file data is sent, and rclone uploads the
+file to the redirect location instead. This lets a server hand uploads
+straight to object storage with a presigned URL.
+
+The upload to the redirect location is sent without the WebDAV
+credentials and without the headers set by --webdav-headers.
+
+If the server only redirects after rclone has started sending the
+file, the upload fails and is retried. If that happens because the
+server is slow to answer, increase --expect-continue-timeout.
+
+Chunked (nextcloud) and TUS uploads are not affected.
+`,
+			Advanced: true,
+			Default:  false,
 		},
 			fshttp.UnixSocketConfig,
 			{
@@ -215,6 +238,7 @@ type Options struct {
 	ExcludeMounts      bool                 `config:"owncloud_exclude_mounts"`
 	UnixSocket         string               `config:"unix_socket"`
 	AuthRedirect       bool                 `config:"auth_redirect"`
+	PutRedirect        bool                 `config:"put_redirect"`
 }
 
 // Fs represents a remote webdav
@@ -1790,10 +1814,25 @@ func (o *Object) updateSimple(ctx context.Context, body io.Reader, getBody func(
 		ExtraHeaders:  extraHeaders,
 		RootURL:       rootURL,
 	}
+	// With put_redirect the transport holds the body back until the
+	// server answers "Expect: 100-continue", so a redirect can be
+	// followed with the body still unread.
+	var counter *readers.CountingReader
+	if o.fs.opt.PutRedirect && size > 0 {
+		counter = readers.NewCountingReader(body)
+		opts.Body = counter
+		opts.GetBody = nil
+		opts.NoRedirect = true
+		opts.ExtraHeaders = maps.Clone(extraHeaders)
+		opts.ExtraHeaders["Expect"] = "100-continue"
+	}
 	err = o.fs.pacer.CallNoRetry(func() (bool, error) {
 		resp, err = o.fs.srv.Call(ctx, &opts)
 		return o.fs.shouldRetry(ctx, resp, err)
 	})
+	if counter != nil && resp != nil && (resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect) {
+		err = o.putToRedirect(ctx, resp, counter, size, contentType)
+	}
 	if err != nil {
 		// Give the WebDAV server a chance to get its internal state in order after the
 		// error.  The error may have been local in which case we closed the connection.
@@ -1804,6 +1843,44 @@ func (o *Object) updateSimple(ctx context.Context, body io.Reader, getBody func(
 		// Remove failed upload
 		_ = o.Remove(ctx)
 		return err
+	}
+	return nil
+}
+
+// putToRedirect sends the upload to the location of a 307/308 reply to
+// a PUT made with put_redirect. The WebDAV client isn't used so that
+// its credentials and headers are not sent to the new location.
+func (o *Object) putToRedirect(ctx context.Context, resp *http.Response, body *readers.CountingReader, size int64, contentType string) (err error) {
+	if n := body.BytesRead(); n != 0 {
+		return fmt.Errorf("upload redirected after %d bytes were sent: try increasing --expect-continue-timeout", n)
+	}
+	loc, err := resp.Location()
+	if err != nil {
+		return fmt.Errorf("upload redirect: %w", err)
+	}
+	if loc.Scheme != "https" && o.fs.endpoint.Scheme == "https" {
+		return fmt.Errorf("upload redirect from https to %s refused", loc.Scheme)
+	}
+	fs.Debugf(o, "Upload redirected to %s://%s", loc.Scheme, loc.Host)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, loc.String(), body)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = size
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	res, err := fshttp.NewClient(ctx).Do(req)
+	if err != nil {
+		return fmt.Errorf("upload to redirect location: %w", err)
+	}
+	defer fs.CheckClose(res.Body, &err)
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		msg, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
+		return fmt.Errorf("upload to redirect location: %s: %s", res.Status, strings.TrimSpace(string(msg)))
+	}
+	if n := body.BytesRead(); n != uint64(size) {
+		return fmt.Errorf("upload to redirect location: sent %d of %d bytes", n, size)
 	}
 	return nil
 }

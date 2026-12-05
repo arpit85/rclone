@@ -616,3 +616,90 @@ func TestNextcloudPublicShareHeader(t *testing.T) {
 		})
 	}
 }
+
+func TestPutRedirect(t *testing.T) {
+	body := []byte("0123456789")
+	tests := []struct {
+		name         string
+		enabled      bool
+		redirect     bool // server answers the PUT with a 307
+		readFirst    bool // server reads the body before redirecting
+		wantErr      bool
+		wantExpect   string
+		wantAtTarget bool
+	}{
+		{name: "redirect before body", enabled: true, redirect: true, wantExpect: "100-continue", wantAtTarget: true},
+		{name: "redirect after body", enabled: true, redirect: true, readFirst: true, wantErr: true, wantExpect: "100-continue"},
+		{name: "no redirect", enabled: true, wantExpect: "100-continue"},
+		{name: "disabled", enabled: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var targetBody []byte
+			var targetAuth string
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetAuth = r.Header.Get("Authorization")
+				targetBody, _ = io.ReadAll(r.Body)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer target.Close()
+
+			var gotExpect string
+			var davBody int
+			dav := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodPut:
+					gotExpect = r.Header.Get("Expect")
+					if !test.redirect || test.readFirst {
+						b, _ := io.ReadAll(r.Body)
+						davBody = len(b)
+					}
+					if test.redirect {
+						w.Header().Set("Location", target.URL+"/presigned?sig=x")
+						w.WriteHeader(http.StatusTemporaryRedirect)
+						return
+					}
+					w.WriteHeader(http.StatusCreated)
+				case "PROPFIND":
+					w.WriteHeader(http.StatusMultiStatus)
+					_, _ = io.WriteString(w, `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/file</d:href><d:propstat><d:prop><d:getcontentlength>10</d:getcontentlength><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`)
+				case "MKCOL":
+					w.WriteHeader(http.StatusCreated)
+				case "DELETE":
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer dav.Close()
+
+			configfile.Install()
+			m := configmap.Simple{
+				"type": "webdav",
+				"url":  dav.URL,
+				"user": "alice",
+				"pass": obscure.MustObscure("secret"),
+			}
+			if test.enabled {
+				m["put_redirect"] = "true"
+			}
+			f, err := webdav.NewFs(context.Background(), remoteName, "", m)
+			require.NoError(t, err)
+			src := object.NewStaticObjectInfo("file", time.Now(), int64(len(body)), true, nil, f)
+			_, err = f.Put(context.Background(), bytes.NewReader(body), src)
+			if test.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, test.wantExpect, gotExpect)
+			if test.wantAtTarget {
+				assert.Equal(t, body, targetBody, "body should reach the redirect location")
+				assert.Empty(t, targetAuth, "credentials must not be sent to the redirect location")
+				assert.Zero(t, davBody, "no body should be sent to the WebDAV server")
+			} else {
+				assert.Nil(t, targetBody, "nothing should be sent to the redirect location")
+			}
+		})
+	}
+}
